@@ -29,7 +29,7 @@
     <string name="main_shizuku_checking">Shizuku: checking…</string>
     <string name="main_transport_usb">USB / Puck</string>
     <string name="main_transport_usb_evdev">USB OTG Gamepad</string>
-    <string name="main_transport_usb_evdev_subtitle">DragonRise Generic USB Joystick (0079:0006) via evdev</string>
+    <string name="main_transport_usb_evdev_subtitle">DragonRise Generic USB Joystick (0079:0006) via raw USB HID</string>
     <string name="main_transport_bt">Bluetooth</string>
     <string name="main_controller_disconnected">Controller: disconnected</string>
     <string name="main_battery_placeholder">Battery: —</string>

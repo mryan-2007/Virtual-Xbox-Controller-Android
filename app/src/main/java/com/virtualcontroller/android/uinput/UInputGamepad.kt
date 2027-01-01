@@ -443,6 +443,26 @@ class UInputGamepad(private val context: Context, initialProfile: GamepadProfile
         }
     }
 
+    /**
+     * Send an already-mapped Xbox 360 frame directly to the Shizuku uinput gamepad,
+     * bypassing Steam button remapping, calibration deadzones, and desktop mouse mode.
+     */
+    fun pushRawXboxFrame(
+        buttons: Int,
+        lx: Int, ly: Int,
+        rx: Int, ry: Int,
+        lt: Int, rt: Int,
+        dpadX: Int, dpadY: Int,
+    ) {
+        val svc = service ?: return
+        if (!deviceReady) return
+        try {
+            svc.sendFrame(buttons, lx, ly, rx, ry, lt, rt, dpadX, dpadY)
+        } catch (t: Throwable) {
+            Log.e(TAG, "pushRawXboxFrame IPC failed: ${t.message}")
+        }
+    }
+
     fun startEvdevReader(listener: com.virtualcontroller.android.ipc.IInputEventListener, deviceFilter: String?) {
         try {
             service?.startEvdevReader(listener, deviceFilter)

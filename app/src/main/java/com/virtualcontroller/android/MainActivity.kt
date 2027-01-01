@@ -33,6 +33,7 @@ import com.virtualcontroller.android.ui.*
 import com.virtualcontroller.android.uinput.GamepadProfile
 import com.virtualcontroller.android.update.UpdateChecker
 import com.virtualcontroller.android.update.UpdateInstaller
+import com.virtualcontroller.android.usb.DragonRiseHidParser
 import com.virtualcontroller.android.usb.UsbConnectionManager
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -89,7 +90,8 @@ class MainActivity : ComponentActivity() {
                     device?.let { onDeviceAttached(it) }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    if (transport == Transport.USB) {
+                    val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    if (device == null || isMatchingUsbDevice(device, transport)) {
                         stopControllerService()
                         log("Controller disconnected")
                     }
@@ -293,11 +295,18 @@ class MainActivity : ComponentActivity() {
     /** Everything must already be granted: auto-launch never prompts, it opens the app instead. */
     private fun canAutoLaunch(device: UsbDevice): Boolean =
         Prefs.getAutoLaunch(this) &&
-            Prefs.getTransport(this) == Transport.USB &&
-            device.vendorId == UsbConnectionManager.STEAM_VID &&
+            isMatchingUsbDevice(device, Prefs.getTransport(this)) &&
             (getSystemService(USB_SERVICE) as UsbManager).hasPermission(device) &&
             Shizuku.pingBinder() &&
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+
+    private fun isMatchingUsbDevice(device: UsbDevice, targetTransport: Transport): Boolean =
+        when (targetTransport) {
+            Transport.USB       -> device.vendorId == UsbConnectionManager.STEAM_VID
+            Transport.USB_EVDEV -> device.vendorId == DragonRiseHidParser.VENDOR_ID &&
+                device.productId == DragonRiseHidParser.PRODUCT_ID
+            Transport.BLUETOOTH -> false
+        }
 
     /** Re-read everything a loaded game profile may have overwritten. */
     private fun syncFromPrefs() {
@@ -396,7 +405,7 @@ class MainActivity : ComponentActivity() {
                 when (Prefs.getTransport(this)) {
                     Transport.USB       -> checkAndRequestUsb()
                     Transport.BLUETOOTH -> startBluetoothService()
-                    Transport.USB_EVDEV -> startUsbEvdevService()
+                    Transport.USB_EVDEV -> checkAndRequestDragonRiseUsb()
                 }
             }
         }
@@ -412,11 +421,35 @@ class MainActivity : ComponentActivity() {
         log("Service started (Bluetooth)")
     }
 
-    private fun startUsbEvdevService() {
-        startForegroundService(Intent(this, ControllerService::class.java))
-        // Shizuku shell UID grabs /dev/input/eventX directly; no UsbManager permission prompt needed.
-        serviceRunning = true
-        log("Service started (USB OTG evdev)")
+    private fun checkAndRequestDragonRiseUsb() {
+        val usbManager = getSystemService(USB_SERVICE) as UsbManager
+        val device = usbManager.deviceList.values.firstOrNull {
+            it.vendorId == DragonRiseHidParser.VENDOR_ID &&
+                it.productId == DragonRiseHidParser.PRODUCT_ID
+        }
+
+        if (device == null) {
+            log("No DragonRise USB controller (0079:0006) found — plug it in first")
+            Toast.makeText(this, "No DragonRise USB controller detected", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        if (usbManager.hasPermission(device)) {
+            startControllerService(device)
+        } else {
+            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val permIntent = PendingIntent.getBroadcast(
+                this, 0,
+                Intent(usbPermissionAction).setPackage(packageName),
+                piFlags
+            )
+            usbManager.requestPermission(device, permIntent)
+            log("Requesting USB permission for DragonRise 0079:0006...")
+        }
     }
 
     private fun checkAndRequestUsb() {
@@ -445,8 +478,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onDeviceAttached(device: UsbDevice) {
-        if (device.vendorId != UsbConnectionManager.STEAM_VID) return
-        log("Steam Controller attached")
+        if (!isMatchingUsbDevice(device, Prefs.getTransport(this))) return
+        log("USB controller attached (VID=0x${device.vendorId.toString(16)} PID=0x${device.productId.toString(16)})")
         checkPermissionsAndStart()
     }
 

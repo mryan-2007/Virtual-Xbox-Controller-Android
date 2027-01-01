@@ -42,7 +42,14 @@ class UsbConnectionManager(private val context: Context) {
         return usbManager.deviceList.values.firstOrNull { it.vendorId == STEAM_VID }
     }
 
-    fun connect(dev: UsbDevice): Boolean {
+    fun findDragonRiseController(): UsbDevice? {
+        return usbManager.deviceList.values.firstOrNull {
+            it.vendorId == DragonRiseHidParser.VENDOR_ID &&
+                it.productId == DragonRiseHidParser.PRODUCT_ID
+        }
+    }
+
+    fun connect(dev: UsbDevice, preferHidInterrupt: Boolean = false): Boolean {
         if (!usbManager.hasPermission(dev)) {
             Log.e(TAG, "No USB permission for device")
             return false
@@ -57,7 +64,7 @@ class UsbConnectionManager(private val context: Context) {
         }
 
         // Try each interface in order, pick the first one with an IN endpoint that accepts a claim
-        val (iface, ep) = findBestInterface(dev, conn) ?: run {
+        val (iface, ep) = findBestInterface(dev, conn, preferHidInterrupt) ?: run {
             Log.e(TAG, "No usable interface/endpoint found")
             conn.close()
             return false
@@ -108,20 +115,33 @@ class UsbConnectionManager(private val context: Context) {
         }
     }
 
-    private fun findBestInterface(dev: UsbDevice, conn: UsbDeviceConnection): Pair<UsbInterface, UsbEndpoint>? {
-        // Prefer vendor-defined (0xFF) or HID (0x03) interfaces with an IN endpoint
+    private fun findBestInterface(
+        dev: UsbDevice,
+        conn: UsbDeviceConnection,
+        preferHidInterrupt: Boolean,
+    ): Pair<UsbInterface, UsbEndpoint>? {
         val preferred = (0 until dev.interfaceCount)
             .map { dev.getInterface(it) }
             .sortedByDescending {
-                when (it.interfaceClass) {
-                    0xFF -> 2   // vendor-defined first
-                    UsbConstants.USB_CLASS_HID -> 1
-                    else -> 0
+                if (preferHidInterrupt) {
+                    when (it.interfaceClass) {
+                        UsbConstants.USB_CLASS_HID -> 2 // HID first to detach hid-dr
+                        0xFF -> 1
+                        else -> 0
+                    }
+                } else {
+                    when (it.interfaceClass) {
+                        0xFF -> 2   // vendor-defined first
+                        UsbConstants.USB_CLASS_HID -> 1
+                        else -> 0
+                    }
                 }
             }
 
         for (iface in preferred) {
-            val ep = findInEndpoint(iface) ?: continue
+            val ep = (if (preferHidInterrupt) findInterruptInEndpoint(iface) else null)
+                ?: findInEndpoint(iface)
+                ?: continue
             if (conn.claimInterface(iface, true)) {
                 return iface to ep
             } else {
@@ -156,6 +176,17 @@ class UsbConnectionManager(private val context: Context) {
             if (ep.direction == UsbConstants.USB_DIR_OUT &&
                 (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK ||
                  ep.type == UsbConstants.USB_ENDPOINT_XFER_INT)) {
+                return ep
+            }
+        }
+        return null
+    }
+
+    private fun findInterruptInEndpoint(iface: UsbInterface): UsbEndpoint? {
+        for (i in 0 until iface.endpointCount) {
+            val ep = iface.getEndpoint(i)
+            if (ep.direction == UsbConstants.USB_DIR_IN &&
+                ep.type == UsbConstants.USB_ENDPOINT_XFER_INT) {
                 return ep
             }
         }

@@ -2,4 +2,6 @@
 <resources>
     <!-- Valve Steam Controller: VID 0x28DE = 10334 decimal -->
     <usb-device vendor-id="10334" />
+    <!-- DragonRise Inc. Generic USB Joystick: VID 0x0079 = 121, PID 0x0006 = 6 -->
+    <usb-device vendor-id="121" product-id="6" />
 </resources>

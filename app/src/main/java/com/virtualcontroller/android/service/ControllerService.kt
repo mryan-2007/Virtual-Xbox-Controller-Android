@@ -26,6 +26,8 @@ import com.virtualcontroller.android.parser.SteamControllerState
 import com.virtualcontroller.android.parser.SteamReportParser
 import com.virtualcontroller.android.protocol.SteamCommands
 import com.virtualcontroller.android.uinput.UInputGamepad
+import com.virtualcontroller.android.usb.DragonRiseHidParser
+import com.virtualcontroller.android.usb.DragonRiseUsbReader
 import com.virtualcontroller.android.usb.HidReportReader
 import com.virtualcontroller.android.usb.SteamHidProtocol
 import com.virtualcontroller.android.usb.UsbConnectionManager
@@ -49,8 +51,6 @@ class ControllerService : Service() {
         const val ACTION_NEXT_PROFILE = "com.virtualcontroller.android.NEXT_PROFILE"
         const val ACTION_TEST_RUMBLE = "com.virtualcontroller.android.TEST_RUMBLE"
         private const val TEST_RUMBLE_DURATION_MS = 5000L
-        private const val DRAGONRISE_VID = 0x0079
-        private const val DRAGONRISE_PID = 0x0006
 
         // Observed by DebugActivity / MainActivity for live display
         private val _stateFlow = MutableStateFlow<SteamControllerState?>(null)
@@ -79,6 +79,8 @@ class ControllerService : Service() {
     private lateinit var uinput: UInputGamepad
     private var mode: InjectionMode = InjectionMode.NONE
     private var reader: HidReportReader? = null
+    private var dragonRiseReader: DragonRiseUsbReader? = null
+    private var dragonRiseSeq = 0
     private var heartbeatJob: Job? = null
     private var initialized = false
 
@@ -356,7 +358,7 @@ class ControllerService : Service() {
         val ok = when (transport) {
             Transport.USB       -> initUsb(device)
             Transport.BLUETOOTH -> initBluetooth()
-            Transport.USB_EVDEV -> initUsbEvdev()
+            Transport.USB_EVDEV -> initDragonRiseUsb(device)
         }
         if (!ok) {
             Log.e(TAG, "Transport init failed, stopping service")
@@ -404,22 +406,34 @@ class ControllerService : Service() {
         }
     }
 
-    // Mirrors USB OTG evdev state to UI/Debug without re-injecting through handleState(),
-    // because the native reader writes directly to the virtual Xbox 360 uinput device.
-    private val usbEvdevEventListener = object : com.virtualcontroller.android.ipc.IInputEventListener.Stub() {
-        override fun onInputFrame(report: ByteArray?) {
-            if (report == null || report.isEmpty()) return
-            val reportId = report[0].toInt() and 0xFF
-            if (!SteamReportParser.isStateReportId(reportId)) return
-            val state = SteamReportParser.parse(report) ?: SteamReportParser.parseRaw(report)
-            _stateFlow.value = state
-            _rawReportFlow.value = report
+    private fun initDragonRiseUsb(device: UsbDevice?): Boolean {
+        val dev = device ?: usbManager.findDragonRiseController()
+        if (dev == null) {
+            Log.e(TAG, "No DragonRise USB controller (0079:0006) found")
+            return false
         }
-    }
+        if (!usbManager.connect(dev, preferHidInterrupt = true)) {
+            Log.e(TAG, "Failed to connect DragonRise USB device (claimInterface/permission)")
+            return false
+        }
+        val conn = usbManager.connection!!
+        val ep   = usbManager.endpointIn!!
 
-    private fun initUsbEvdev(): Boolean {
-        Log.i(TAG, "Starting USB OTG evdev reader (VID=0x${DRAGONRISE_VID.toString(16)} PID=0x${DRAGONRISE_PID.toString(16)})")
-        uinput.startUsbEvdevReader(usbEvdevEventListener, DRAGONRISE_VID, DRAGONRISE_PID)
+        dragonRiseSeq = 0
+        dragonRiseReader = DragonRiseUsbReader(conn, ep) { frame, _ ->
+            uinput.pushRawXboxFrame(
+                frame.buttons,
+                frame.lx, frame.ly,
+                frame.rx, frame.ry,
+                frame.lt, frame.rt,
+                frame.dpadX, frame.dpadY,
+            )
+            val preview = DragonRiseHidParser.toSteamPreviewReport(frame, dragonRiseSeq++)
+            _stateFlow.value = SteamReportParser.parse(preview) ?: SteamReportParser.parseRaw(preview)
+            _rawReportFlow.value = preview
+        }
+        dragonRiseReader?.start(scope)
+        Log.i(TAG, "DragonRise raw USB HID reader started (hid-dr detached)")
         return true
     }
 
@@ -637,6 +651,8 @@ class ControllerService : Service() {
 
     override fun onDestroy() {
         unregisterReceiver(usbDetachReceiver)
+        dragonRiseReader?.stop()
+        dragonRiseReader = null
         try { uinput.stopUsbEvdevReader() } catch (_: Throwable) {}
         try { uinput.stopEvdevReader() } catch (_: Throwable) {}
         try { uinput.unbind() } catch (_: Throwable) {}

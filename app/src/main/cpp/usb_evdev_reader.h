@@ -71,8 +71,8 @@ bool apply_dragonrise_event(const struct input_event& ev,
                             const UsbEvdevConfig& config,
                             UsbEvdevFrame& state);
 
-// Auto-detects the /dev/input/eventX path for the given USB VID/PID via
-// /proc/bus/input/devices, falling back to sysfs /sys/class/input/eventX/device/id/*.
+// Auto-detects the /dev/input/eventX path for the given USB VID/PID by directly
+// probing /dev/input/event0..event31 with O_RDONLY | O_NONBLOCK and EVIOCGID.
 std::string find_evdev_path_by_vid_pid(uint16_t vendor_id, uint16_t product_id);
 
 // Starts the background reader thread (stops any previously running instance first).
