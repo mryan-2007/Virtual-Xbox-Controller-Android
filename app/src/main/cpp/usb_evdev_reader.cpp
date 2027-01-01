@@ -2,18 +2,17 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
-#define LOG_TAG "usb_evdev"
+#define LOG_TAG "UsbEvdevReader"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #else
 #include <cstdio>
-#define LOGI(...) do { std::fprintf(stderr, "I/usb_evdev: " __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
-#define LOGW(...) do { std::fprintf(stderr, "W/usb_evdev: " __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
-#define LOGE(...) do { std::fprintf(stderr, "E/usb_evdev: " __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
+#define LOGI(...) do { std::fprintf(stderr, "I/UsbEvdevReader: " __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
+#define LOGW(...) do { std::fprintf(stderr, "W/UsbEvdevReader: " __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
+#define LOGE(...) do { std::fprintf(stderr, "E/UsbEvdevReader: " __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
 #endif
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -23,13 +22,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -38,6 +33,7 @@ namespace usb_evdev {
 
 namespace {
 
+constexpr int      kMaxEventIndex       = 31;  // scan /dev/input/event0 .. /dev/input/event31
 constexpr int      kPollTimeoutMs       = 50;
 constexpr uint64_t kRescanIntervalMs    = 1000;
 constexpr uint64_t kListenerThrottleMs  = 16;  // ~60 Hz UI/debug mirror
@@ -52,123 +48,35 @@ uint64_t monotonic_ms() {
            static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
 }
 
-bool read_hex_file(const std::string& path, uint16_t& out) {
-    std::ifstream file(path);
-    if (!file.is_open()) return false;
-    std::string token;
-    if (!(file >> token)) return false;
-    char* end = nullptr;
-    unsigned long val = std::strtoul(token.c_str(), &end, 16);
-    if (end == token.c_str() || val > 0xFFFFul) return false;
-    out = static_cast<uint16_t>(val);
-    return true;
-}
-
-bool parse_proc_id_line(const std::string& line, uint16_t& vid_out, uint16_t& pid_out) {
-    // Format: I: Bus=0003 Vendor=0079 Product=0006 Version=0110
-    if (line.size() < 3 || line[0] != 'I' || line[1] != ':') return false;
-    const auto vpos = line.find("Vendor=");
-    const auto ppos = line.find("Product=");
-    if (vpos == std::string::npos || ppos == std::string::npos) return false;
-
-    char* end = nullptr;
-    unsigned long vid = std::strtoul(line.c_str() + vpos + 7, &end, 16);
-    if (end == line.c_str() + vpos + 7 || vid > 0xFFFFul) return false;
-
-    unsigned long pid = std::strtoul(line.c_str() + ppos + 8, &end, 16);
-    if (end == line.c_str() + ppos + 8 || pid > 0xFFFFul) return false;
-
-    vid_out = static_cast<uint16_t>(vid);
-    pid_out = static_cast<uint16_t>(pid);
-    return true;
-}
-
-std::string extract_event_handler(const std::string& line) {
-    // Format: H: Handlers=event7 js0
-    if (line.size() < 3 || line[0] != 'H' || line[1] != ':') return {};
-    const auto hpos = line.find("Handlers=");
-    if (hpos == std::string::npos) return {};
-
-    std::istringstream iss(line.substr(hpos + 9));
-    std::string tok;
-    while (iss >> tok) {
-        if (tok.rfind("event", 0) == 0 && tok.size() > 5) {
-            bool all_digits = std::all_of(tok.begin() + 5, tok.end(), [](unsigned char c) {
-                return std::isdigit(c) != 0;
-            });
-            if (all_digits) {
-                return "/dev/input/" + tok;
-            }
-        }
-    }
-    return {};
-}
-
-std::string find_via_proc(uint16_t vendor_id, uint16_t product_id) {
-    std::ifstream file("/proc/bus/input/devices");
-    if (!file.is_open()) return {};
-
-    bool block_matches = false;
-    std::string line;
-    while (std::getline(file, line)) {
-        if (line.empty()) {
-            block_matches = false;
-            continue;
-        }
-        if (line[0] == 'I') {
-            uint16_t vid = 0;
-            uint16_t pid = 0;
-            block_matches = parse_proc_id_line(line, vid, pid) &&
-                            vid == vendor_id &&
-                            pid == product_id;
-        } else if (block_matches && line[0] == 'H') {
-            std::string path = extract_event_handler(line);
-            if (!path.empty()) return path;
-        }
-    }
-    return {};
-}
-
-std::string find_via_sysfs(uint16_t vendor_id, uint16_t product_id) {
-    DIR* dir = opendir("/sys/class/input");
-    if (!dir) return {};
-
-    std::string result;
-    struct dirent* entry = nullptr;
-    while ((entry = readdir(dir)) != nullptr) {
-        if (std::strncmp(entry->d_name, "event", 5) != 0) continue;
-        std::string base = std::string("/sys/class/input/") + entry->d_name + "/device/id/";
-        uint16_t vid = 0;
-        uint16_t pid = 0;
-        if (read_hex_file(base + "vendor", vid) &&
-            read_hex_file(base + "product", pid) &&
-            vid == vendor_id &&
-            pid == product_id) {
-            result = std::string("/dev/input/") + entry->d_name;
-            break;
-        }
-    }
-    closedir(dir);
-    return result;
-}
-
 int open_and_grab_device(const UsbEvdevConfig& config, std::string& out_path) {
     std::string path = find_evdev_path_by_vid_pid(config.vendor_id, config.product_id);
     if (path.empty()) return -1;
 
+    LOGI("Opening matched device %s", path.c_str());
     int fd = open(path.c_str(), O_RDWR | O_NONBLOCK);
-    if (fd < 0) fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
     if (fd < 0) {
-        LOGW("open(%s) failed: %s", path.c_str(), strerror(errno));
-        return -1;
+        const int rw_err = errno;
+        fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        if (fd < 0) {
+            LOGE("Failed to open %s (O_RDWR errno=%d: %s; O_RDONLY errno=%d: %s)",
+                 path.c_str(), rw_err, strerror(rw_err), errno, strerror(errno));
+            return -1;
+        }
+        LOGI("Opened %s with O_RDONLY | O_NONBLOCK (O_RDWR denied: %s)",
+             path.c_str(), strerror(rw_err));
+    } else {
+        LOGI("Opened %s with O_RDWR | O_NONBLOCK", path.c_str());
     }
 
     // Confirm identity directly from the opened node in case of hotplug race.
     struct input_id id{};
-    if (ioctl(fd, EVIOCGID, &id) < 0 ||
-        id.vendor != config.vendor_id ||
-        id.product != config.product_id) {
-        LOGW("%s VID/PID mismatch (got %04x:%04x, want %04x:%04x)",
+    if (ioctl(fd, EVIOCGID, &id) < 0) {
+        LOGE("EVIOCGID failed on %s: %s", path.c_str(), strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (id.vendor != config.vendor_id || id.product != config.product_id) {
+        LOGE("%s VID/PID mismatch on reopen (got %04x:%04x, want %04x:%04x)",
              path.c_str(), id.vendor, id.product, config.vendor_id, config.product_id);
         close(fd);
         return -1;
@@ -178,11 +86,11 @@ int open_and_grab_device(const UsbEvdevConfig& config, std::string& out_path) {
     ioctl(fd, EVIOCGNAME(sizeof(dev_name) - 1), dev_name);
 
     if (ioctl(fd, EVIOCGRAB, 1) == 0) {
-        LOGI("Grabbed %s (\"%s\", %04x:%04x) exclusively with EVIOCGRAB",
+        LOGI("EVIOCGRAB succeeded on %s (\"%s\", %04x:%04x)",
              path.c_str(), dev_name, id.vendor, id.product);
     } else {
-        LOGW("EVIOCGRAB failed on %s (\"%s\"): %s",
-             path.c_str(), dev_name, strerror(errno));
+        LOGE("EVIOCGRAB failed on %s (\"%s\", %04x:%04x): %s",
+             path.c_str(), dev_name, id.vendor, id.product, strerror(errno));
     }
 
     out_path = path;
@@ -430,9 +338,54 @@ bool apply_dragonrise_event(const struct input_event& ev,
 }
 
 std::string find_evdev_path_by_vid_pid(uint16_t vendor_id, uint16_t product_id) {
-    std::string path = find_via_proc(vendor_id, product_id);
-    if (!path.empty()) return path;
-    return find_via_sysfs(vendor_id, product_id);
+    LOGI("Scanning /dev/input/event0..event%d for VID=0x%04X PID=0x%04X (direct EVIOCGID)",
+         kMaxEventIndex, vendor_id, product_id);
+
+    int opened = 0;
+    int denied = 0;
+    int missing = 0;
+    int ioctl_errors = 0;
+
+    for (int i = 0; i <= kMaxEventIndex; ++i) {
+        std::string path = "/dev/input/event" + std::to_string(i);
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        if (fd < 0) {
+            if (errno == ENOENT) {
+                ++missing;
+            } else if (errno == EACCES || errno == EPERM) {
+                ++denied;
+                LOGE("open(%s) denied: %s", path.c_str(), strerror(errno));
+            } else {
+                LOGE("open(%s) failed: %s", path.c_str(), strerror(errno));
+            }
+            continue;
+        }
+
+        ++opened;
+        struct input_id id{};
+        if (ioctl(fd, EVIOCGID, &id) < 0) {
+            ++ioctl_errors;
+            LOGE("EVIOCGID failed on %s: %s", path.c_str(), strerror(errno));
+            close(fd);
+            continue;
+        }
+
+        char dev_name[256] = "Unknown";
+        ioctl(fd, EVIOCGNAME(sizeof(dev_name) - 1), dev_name);
+        LOGI("Checked %s: VID=0x%04X PID=0x%04X bus=0x%04X name=\"%s\"",
+             path.c_str(), id.vendor, id.product, id.bustype, dev_name);
+
+        close(fd);
+        if (id.vendor == vendor_id && id.product == product_id) {
+            LOGI("Matched %s (VID=0x%04X PID=0x%04X name=\"%s\")",
+                 path.c_str(), id.vendor, id.product, dev_name);
+            return path;
+        }
+    }
+
+    LOGI("Scan complete: no match for %04X:%04X (opened=%d denied=%d missing=%d ioctl_err=%d)",
+         vendor_id, product_id, opened, denied, missing, ioctl_errors);
+    return {};
 }
 
 void start_usb_evdev_reader(const UsbEvdevConfig& config,
