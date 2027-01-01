@@ -42,4 +42,9 @@ interface IUInputService {
     void startEvdevReader(IInputEventListener listener, String deviceAddressOrName);
 
     void stopEvdevReader();
+
+    // Wired USB OTG evdev reader (e.g. DragonRise 0x0079:0x0006) writing directly to uinput.
+    void startUsbEvdevReader(IInputEventListener listener, int vendorId, int productId);
+
+    void stopUsbEvdevReader();
 }

@@ -82,7 +82,7 @@ class UInputGamepad(private val context: Context, initialProfile: GamepadProfile
         .debuggable(false)
         // Bumped with every IUInputService change: Shizuku reuses a running service of the
         // same version, and an old one would not know the newer methods.
-        .version(2)
+        .version(3)
 
     @Volatile private var deviceReady = false
 
@@ -456,6 +456,26 @@ class UInputGamepad(private val context: Context, initialProfile: GamepadProfile
             service?.stopEvdevReader()
         } catch (t: Throwable) {
             Log.e(TAG, "stopEvdevReader failed: ${t.message}")
+        }
+    }
+
+    fun startUsbEvdevReader(
+        listener: com.virtualcontroller.android.ipc.IInputEventListener,
+        vendorId: Int,
+        productId: Int,
+    ) {
+        try {
+            service?.startUsbEvdevReader(listener, vendorId, productId)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startUsbEvdevReader failed: ${t.message}")
+        }
+    }
+
+    fun stopUsbEvdevReader() {
+        try {
+            service?.stopUsbEvdevReader()
+        } catch (t: Throwable) {
+            Log.e(TAG, "stopUsbEvdevReader failed: ${t.message}")
         }
     }
 }

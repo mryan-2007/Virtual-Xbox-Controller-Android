@@ -163,6 +163,8 @@ private fun ConnectionSection(
     DividedCard(listOf(
         { ChoiceRow(stringResource(R.string.main_transport_usb), transport == Transport.USB, { onTransport(Transport.USB) },
             subtitle = "Wired cable or wireless Puck") },
+        { ChoiceRow(stringResource(R.string.main_transport_usb_evdev), transport == Transport.USB_EVDEV, { onTransport(Transport.USB_EVDEV) },
+            subtitle = stringResource(R.string.main_transport_usb_evdev_subtitle)) },
         { ChoiceRow(stringResource(R.string.main_transport_bt), transport == Transport.BLUETOOTH, { onTransport(Transport.BLUETOOTH) },
             subtitle = stringResource(R.string.main_bt_subtitle)) },
     ))

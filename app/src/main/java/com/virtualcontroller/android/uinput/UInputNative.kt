@@ -25,4 +25,11 @@ object UInputNative {
 
     external fun startEvdevReader(listener: com.virtualcontroller.android.ipc.IInputEventListener?, deviceFilter: String?)
     external fun stopEvdevReader()
+
+    external fun startUsbEvdevReader(
+        listener: com.virtualcontroller.android.ipc.IInputEventListener?,
+        vendorId: Int,
+        productId: Int,
+    )
+    external fun stopUsbEvdevReader()
 }

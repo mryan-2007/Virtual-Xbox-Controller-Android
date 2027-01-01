@@ -49,6 +49,8 @@ class ControllerService : Service() {
         const val ACTION_NEXT_PROFILE = "com.virtualcontroller.android.NEXT_PROFILE"
         const val ACTION_TEST_RUMBLE = "com.virtualcontroller.android.TEST_RUMBLE"
         private const val TEST_RUMBLE_DURATION_MS = 5000L
+        private const val DRAGONRISE_VID = 0x0079
+        private const val DRAGONRISE_PID = 0x0006
 
         // Observed by DebugActivity / MainActivity for live display
         private val _stateFlow = MutableStateFlow<SteamControllerState?>(null)
@@ -281,6 +283,7 @@ class ControllerService : Service() {
         Log.v(TAG, "Rumble → controller: strong=$scaledStrong weak=$scaledWeak (intensity=$intensity%)")
         when (Prefs.getTransport(this)) {
             Transport.BLUETOOTH -> btManager.sendRumble(scaledStrong, scaledWeak)
+            Transport.USB_EVDEV -> Unit  // Generic USB OTG evdev pads do not use Steam rumble
             Transport.USB       -> {
                 val conn = usbManager.connection
                 if (conn == null) {
@@ -353,6 +356,7 @@ class ControllerService : Service() {
         val ok = when (transport) {
             Transport.USB       -> initUsb(device)
             Transport.BLUETOOTH -> initBluetooth()
+            Transport.USB_EVDEV -> initUsbEvdev()
         }
         if (!ok) {
             Log.e(TAG, "Transport init failed, stopping service")
@@ -398,6 +402,25 @@ class ControllerService : Service() {
             val state = SteamReportParser.parse(report) ?: SteamReportParser.parseRaw(report)
             onHidFrame(state, report)
         }
+    }
+
+    // Mirrors USB OTG evdev state to UI/Debug without re-injecting through handleState(),
+    // because the native reader writes directly to the virtual Xbox 360 uinput device.
+    private val usbEvdevEventListener = object : com.virtualcontroller.android.ipc.IInputEventListener.Stub() {
+        override fun onInputFrame(report: ByteArray?) {
+            if (report == null || report.isEmpty()) return
+            val reportId = report[0].toInt() and 0xFF
+            if (!SteamReportParser.isStateReportId(reportId)) return
+            val state = SteamReportParser.parse(report) ?: SteamReportParser.parseRaw(report)
+            _stateFlow.value = state
+            _rawReportFlow.value = report
+        }
+    }
+
+    private fun initUsbEvdev(): Boolean {
+        Log.i(TAG, "Starting USB OTG evdev reader (VID=0x${DRAGONRISE_VID.toString(16)} PID=0x${DRAGONRISE_PID.toString(16)})")
+        uinput.startUsbEvdevReader(usbEvdevEventListener, DRAGONRISE_VID, DRAGONRISE_PID)
+        return true
     }
 
     private fun initBluetooth(): Boolean {
@@ -614,6 +637,7 @@ class ControllerService : Service() {
 
     override fun onDestroy() {
         unregisterReceiver(usbDetachReceiver)
+        try { uinput.stopUsbEvdevReader() } catch (_: Throwable) {}
         try { uinput.stopEvdevReader() } catch (_: Throwable) {}
         try { uinput.unbind() } catch (_: Throwable) {}
         scope.cancel()

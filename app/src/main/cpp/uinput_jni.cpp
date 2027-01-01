@@ -14,11 +14,14 @@
 #include <time.h>
 #include <dirent.h>
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include <string>
 #include <algorithm>
 #include <poll.h>
+#include "usb_evdev_reader.h"
 
 #define LOG_TAG "uinput_jni"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -81,6 +84,7 @@ static const gamepad_profile* find_profile(int id) {
 static int g_fd_gamepad = -1;
 static int g_fd_mouse   = -1;
 static int g_fd_kbd     = -1;
+static std::mutex g_gamepad_fd_mutex;
 
 // Cached "last frame" state for delta encoding in sendMouseFrame.
 // Reset on every destroy_devices() so a new device starts from a clean slate.
@@ -242,11 +246,14 @@ fail:
 
 static void destroy_devices() {
     bool destroyed = false;
-    if (g_fd_gamepad >= 0) {
-        ioctl(g_fd_gamepad, UI_DEV_DESTROY);
-        close(g_fd_gamepad);
-        g_fd_gamepad = -1;
-        destroyed = true;
+    {
+        std::lock_guard<std::mutex> lock(g_gamepad_fd_mutex);
+        if (g_fd_gamepad >= 0) {
+            ioctl(g_fd_gamepad, UI_DEV_DESTROY);
+            close(g_fd_gamepad);
+            g_fd_gamepad = -1;
+            destroyed = true;
+        }
     }
     if (g_fd_mouse >= 0) {
         ioctl(g_fd_mouse, UI_DEV_DESTROY);
@@ -342,7 +349,10 @@ Java_com_virtualcontroller_android_uinput_UInputNative_createDevice(JNIEnv*, jcl
     g_pending_weak   = -1;
 
     LOGI("Virtual gamepad created (profile=%d), fd=%d", prof->id, fd);
-    g_fd_gamepad = fd;
+    {
+        std::lock_guard<std::mutex> lock(g_gamepad_fd_mutex);
+        g_fd_gamepad = fd;
+    }
 
     // Sidecar mouse + keyboard — non-fatal if either fails (gamepad still works).
     g_fd_mouse = create_mouse_fd(prof->vid, (uint16_t)(prof->pid + 0x100));
@@ -361,13 +371,12 @@ fail:
     return JNI_FALSE;
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_virtualcontroller_android_uinput_UInputNative_sendFrame(
-        JNIEnv*, jclass,
-        jint buttons,
-        jint lx, jint ly, jint rx, jint ry,
-        jint lt, jint rt,
-        jint dpadX, jint dpadY) {
+static void emit_xbox_frame(
+        int buttons,
+        int lx, int ly, int rx, int ry,
+        int lt, int rt,
+        int dpadX, int dpadY) {
+    std::lock_guard<std::mutex> lock(g_gamepad_fd_mutex);
     if (g_fd_gamepad < 0) return;
 
     // Bit-to-keycode pairs — order must match XboxDescriptor.kt bit positions.
@@ -395,6 +404,16 @@ Java_com_virtualcontroller_android_uinput_UInputNative_sendFrame(
     write_event(g_fd_gamepad, EV_ABS, ABS_HAT0Y, dpadY);
 
     write_event(g_fd_gamepad, EV_SYN, SYN_REPORT, 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_virtualcontroller_android_uinput_UInputNative_sendFrame(
+        JNIEnv*, jclass,
+        jint buttons,
+        jint lx, jint ly, jint rx, jint ry,
+        jint lt, jint rt,
+        jint dpadX, jint dpadY) {
+    emit_xbox_frame(buttons, lx, ly, rx, ry, lt, rt, dpadX, dpadY);
 }
 
 // Drain any pending events from the uinput fd. We care about:
@@ -523,8 +542,11 @@ Java_com_virtualcontroller_android_uinput_UInputNative_sendMouseFrame(
     }
 }
 
+static void stop_usb_evdev_reader_internal();
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_virtualcontroller_android_uinput_UInputNative_destroy(JNIEnv*, jclass) {
+    stop_usb_evdev_reader_internal();
     destroy_devices();
     LOGI("Virtual devices destroyed");
 }
@@ -975,5 +997,141 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_virtualcontroller_android_uinput_UInputNative_stopEvdevReader(JNIEnv*, jclass) {
     stop_evdev_reader_internal();
     LOGI("stopEvdevReader stopped");
+}
+
+// ─── Native USB OTG Evdev Reader (DragonRise 0079:0006 -> direct uinput) ─────
+
+static jobject  g_usb_listener_ref = nullptr;
+static uint8_t  g_usb_report_seq   = 0;
+
+static void stop_usb_evdev_reader_internal() {
+    usb_evdev::stop_usb_evdev_reader();
+    if (g_usb_listener_ref && g_jvm) {
+        JNIEnv* env = nullptr;
+        if (g_jvm->GetEnv((void**)&env, JNI_VERSION_1_6) == JNI_OK && env) {
+            env->DeleteGlobalRef(g_usb_listener_ref);
+        }
+        g_usb_listener_ref = nullptr;
+    }
+}
+
+static void emit_usb_listener_state(JNIEnv* env, jmethodID on_frame_method,
+                                    const usb_evdev::UsbEvdevFrame& frame) {
+    if (!env || !g_usb_listener_ref || !on_frame_method) return;
+
+    uint32_t steam_buttons = 0;
+    const uint32_t xb = static_cast<uint32_t>(frame.buttons);
+    if (xb & usb_evdev::kBtnA)      steam_buttons |= 0x00000001u;
+    if (xb & usb_evdev::kBtnB)      steam_buttons |= 0x00000002u;
+    if (xb & usb_evdev::kBtnX)      steam_buttons |= 0x00000004u;
+    if (xb & usb_evdev::kBtnY)      steam_buttons |= 0x00000008u;
+    if (xb & usb_evdev::kBtnThumbR) steam_buttons |= 0x00000020u;
+    if (xb & usb_evdev::kBtnStart)  steam_buttons |= 0x00000040u;
+    if (xb & usb_evdev::kBtnRB)     steam_buttons |= 0x00000200u;
+    if (xb & usb_evdev::kBtnSelect) steam_buttons |= 0x00004000u;
+    if (xb & usb_evdev::kBtnThumbL) steam_buttons |= 0x00008000u;
+    if (xb & usb_evdev::kBtnMode)   steam_buttons |= 0x00010000u;
+    if (xb & usb_evdev::kBtnLB)     steam_buttons |= 0x00080000u;
+    if (frame.dpad_y > 0)           steam_buttons |= 0x00000400u; // DPAD_DOWN
+    if (frame.dpad_x > 0)           steam_buttons |= 0x00000800u; // DPAD_RIGHT
+    if (frame.dpad_x < 0)           steam_buttons |= 0x00001000u; // DPAD_LEFT
+    if (frame.dpad_y < 0)           steam_buttons |= 0x00002000u; // DPAD_UP
+    if (frame.rt > 127)             steam_buttons |= 0x00800000u; // RT_FULL
+    if (frame.lt > 127)             steam_buttons |= 0x08000000u; // LT_FULL
+
+    const uint16_t lt16 = static_cast<uint16_t>(std::clamp(frame.lt, 0, 255) * 32767 / 255);
+    const uint16_t rt16 = static_cast<uint16_t>(std::clamp(frame.rt, 0, 255) * 32767 / 255);
+    const int16_t lx = static_cast<int16_t>(std::clamp(frame.lx, -32768, 32767));
+    const int16_t rx = static_cast<int16_t>(std::clamp(frame.rx, -32768, 32767));
+    // Mirror into SteamControllerState Y-up convention for DebugScreen display.
+    const int16_t ly = static_cast<int16_t>(frame.ly <= -32767 ? 32767 : -frame.ly);
+    const int16_t ry = static_cast<int16_t>(frame.ry <= -32767 ? 32767 : -frame.ry);
+
+    uint8_t report[40] = {0};
+    report[0]  = 0x45; // REPORT_STATE
+    report[1]  = g_usb_report_seq++;
+    report[2]  = static_cast<uint8_t>(steam_buttons & 0xFFu);
+    report[3]  = static_cast<uint8_t>((steam_buttons >> 8) & 0xFFu);
+    report[4]  = static_cast<uint8_t>((steam_buttons >> 16) & 0xFFu);
+    report[5]  = static_cast<uint8_t>((steam_buttons >> 24) & 0xFFu);
+    report[6]  = static_cast<uint8_t>(lt16 & 0xFFu);
+    report[7]  = static_cast<uint8_t>((lt16 >> 8) & 0xFFu);
+    report[8]  = static_cast<uint8_t>(rt16 & 0xFFu);
+    report[9]  = static_cast<uint8_t>((rt16 >> 8) & 0xFFu);
+    report[10] = static_cast<uint8_t>(lx & 0xFF);
+    report[11] = static_cast<uint8_t>((lx >> 8) & 0xFF);
+    report[12] = static_cast<uint8_t>(ly & 0xFF);
+    report[13] = static_cast<uint8_t>((ly >> 8) & 0xFF);
+    report[14] = static_cast<uint8_t>(rx & 0xFF);
+    report[15] = static_cast<uint8_t>((rx >> 8) & 0xFF);
+    report[16] = static_cast<uint8_t>(ry & 0xFF);
+    report[17] = static_cast<uint8_t>((ry >> 8) & 0xFF);
+
+    jbyteArray jarr = env->NewByteArray(40);
+    if (jarr) {
+        env->SetByteArrayRegion(jarr, 0, 40, reinterpret_cast<const jbyte*>(report));
+        env->CallVoidMethod(g_usb_listener_ref, on_frame_method, jarr);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(jarr);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_virtualcontroller_android_uinput_UInputNative_startUsbEvdevReader(
+        JNIEnv* env, jclass, jobject listener, jint vendorId, jint productId) {
+    stop_usb_evdev_reader_internal();
+
+    if (listener) {
+        g_usb_listener_ref = env->NewGlobalRef(listener);
+    }
+    g_usb_report_seq = 0;
+
+    usb_evdev::UsbEvdevConfig config;
+    config.vendor_id  = static_cast<uint16_t>(vendorId  & 0xFFFF);
+    config.product_id = static_cast<uint16_t>(productId & 0xFFFF);
+
+    auto thread_env    = std::make_shared<JNIEnv*>(nullptr);
+    auto thread_method = std::make_shared<jmethodID>(nullptr);
+    auto attached      = std::make_shared<bool>(false);
+
+    usb_evdev::start_usb_evdev_reader(
+        config,
+        [thread_env, thread_method](const usb_evdev::UsbEvdevFrame& frame, bool notify_listener) {
+            emit_xbox_frame(frame.buttons,
+                            frame.lx, frame.ly, frame.rx, frame.ry,
+                            frame.lt, frame.rt,
+                            frame.dpad_x, frame.dpad_y);
+            if (notify_listener && *thread_env && *thread_method) {
+                emit_usb_listener_state(*thread_env, *thread_method, frame);
+            }
+        },
+        [thread_env, thread_method, attached]() {
+            if (!g_usb_listener_ref || !g_jvm) return;
+            JNIEnv* local_env = nullptr;
+            if (g_jvm->AttachCurrentThread(&local_env, nullptr) != JNI_OK || !local_env) return;
+            *attached = true;
+            *thread_env = local_env;
+            jclass cls = local_env->GetObjectClass(g_usb_listener_ref);
+            if (cls) {
+                *thread_method = local_env->GetMethodID(cls, "onInputFrame", "([B)V");
+                local_env->DeleteLocalRef(cls);
+            }
+        },
+        [thread_env, thread_method, attached]() {
+            *thread_env = nullptr;
+            *thread_method = nullptr;
+            if (*attached && g_jvm) {
+                g_jvm->DetachCurrentThread();
+                *attached = false;
+            }
+        }
+    );
+    LOGI("startUsbEvdevReader started (VID=0x%04X PID=0x%04X)", config.vendor_id, config.product_id);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_virtualcontroller_android_uinput_UInputNative_stopUsbEvdevReader(JNIEnv*, jclass) {
+    stop_usb_evdev_reader_internal();
+    LOGI("stopUsbEvdevReader stopped");
 }
 

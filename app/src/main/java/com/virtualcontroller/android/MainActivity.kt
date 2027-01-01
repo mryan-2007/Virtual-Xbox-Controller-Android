@@ -89,8 +89,10 @@ class MainActivity : ComponentActivity() {
                     device?.let { onDeviceAttached(it) }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    stopControllerService()
-                    log("Controller disconnected")
+                    if (transport == Transport.USB) {
+                        stopControllerService()
+                        log("Controller disconnected")
+                    }
                 }
             }
         }
@@ -394,6 +396,7 @@ class MainActivity : ComponentActivity() {
                 when (Prefs.getTransport(this)) {
                     Transport.USB       -> checkAndRequestUsb()
                     Transport.BLUETOOTH -> startBluetoothService()
+                    Transport.USB_EVDEV -> startUsbEvdevService()
                 }
             }
         }
@@ -407,6 +410,13 @@ class MainActivity : ComponentActivity() {
         // Don't fake "connected" here — stateFlow will flip it once a real HID frame lands.
         serviceRunning = true
         log("Service started (Bluetooth)")
+    }
+
+    private fun startUsbEvdevService() {
+        startForegroundService(Intent(this, ControllerService::class.java))
+        // Shizuku shell UID grabs /dev/input/eventX directly; no UsbManager permission prompt needed.
+        serviceRunning = true
+        log("Service started (USB OTG evdev)")
     }
 
     private fun checkAndRequestUsb() {

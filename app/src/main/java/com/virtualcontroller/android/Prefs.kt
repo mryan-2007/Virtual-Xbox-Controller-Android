@@ -27,7 +27,8 @@ enum class ThemeMode(val id: Int, val displayName: String) {
 
 enum class Transport(val id: Int, val displayName: String) {
     USB(0, "USB / Puck"),
-    BLUETOOTH(1, "Bluetooth");
+    BLUETOOTH(1, "Bluetooth"),
+    USB_EVDEV(2, "USB OTG Gamepad");
     companion object {
         fun fromId(id: Int) = values().firstOrNull { it.id == id } ?: USB
     }

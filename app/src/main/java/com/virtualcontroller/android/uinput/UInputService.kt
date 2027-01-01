@@ -145,6 +145,7 @@ class UInputService : IUInputService.Stub {
     }
 
     override fun destroy() {
+        try { UInputNative.stopUsbEvdevReader() } catch (_: Throwable) {}
         try { UInputNative.stopEvdevReader() } catch (_: Throwable) {}
         try { UInputNative.destroy() } catch (t: Throwable) {
             Log.e(TAG, "destroy native failed: ${t.message}")
@@ -166,6 +167,26 @@ class UInputService : IUInputService.Stub {
             UInputNative.stopEvdevReader()
         } catch (t: Throwable) {
             Log.e(TAG, "stopEvdevReader failed: ${t.message}")
+        }
+    }
+
+    override fun startUsbEvdevReader(
+        listener: com.virtualcontroller.android.ipc.IInputEventListener?,
+        vendorId: Int,
+        productId: Int
+    ) {
+        try {
+            UInputNative.startUsbEvdevReader(listener, vendorId, productId)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startUsbEvdevReader failed: ${t.message}")
+        }
+    }
+
+    override fun stopUsbEvdevReader() {
+        try {
+            UInputNative.stopUsbEvdevReader()
+        } catch (t: Throwable) {
+            Log.e(TAG, "stopUsbEvdevReader failed: ${t.message}")
         }
     }
 }
